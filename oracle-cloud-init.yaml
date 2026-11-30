@@ -1,0 +1,9 @@
+#cloud-config
+# Paste into Oracle Cloud > Create instance > Advanced options > Initialization script.
+# The VM installs the Aspida node on first boot. No user data is logged.
+package_update: true
+packages:
+  - git
+runcmd:
+  - git clone --depth 1 https://github.com/meltemiapps/aspida-node /opt/aspida-node
+  - bash /opt/aspida-node/install.sh

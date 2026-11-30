@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# aspida-peer: add, remove and list devices on an Aspida Node.
+#
+#   aspida-peer add <label> [device-public-key]
+#       With a public key: the device made its own keys (preferred; the private
+#       key never exists on the server). Without one: a key pair is generated,
+#       shown once as a config and QR code, and the private key is discarded.
+#   aspida-peer remove <label>
+#   aspida-peer list
+#
+# Labels should be pseudonymous (e.g. "device-07"), not real names.
+# Licence: MIT
+
+set -euo pipefail
+
+ASPIDA_DIR=/etc/aspida
+PEERS="$ASPIDA_DIR/peers.conf"
+# shellcheck source=/dev/null
+source "$ASPIDA_DIR/node.env"
+
+[[ $EUID -eq 0 ]] || { echo "Run as root." >&2; exit 1; }
+
+usage() { sed -n '2,13p' "$0"; exit 1; }
+
+valid_label() { [[ "$1" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; }
+
+peer_count() { grep -c '^# aspida:label=' "$PEERS" || true; }
+
+next_host() {
+  local n
+  for n in $(seq 2 254); do
+    if ! grep -q "AllowedIPs = ${WG_NET4}.${n}/32" "$PEERS"; then
+      echo "$n"; return 0
+    fi
+  done
+  return 1
+}
+
+cmd_add() {
+  local label="${1:-}" pub="${2:-}" priv="" host
+  valid_label "$label" || { echo "Label must be 1-32 letters, digits, dot, dash or underscore." >&2; exit 1; }
+  if grep -q "^# aspida:label=${label}\$" "$PEERS"; then
+    echo "A device called '${label}' already exists." >&2; exit 1
+  fi
+  if (( $(peer_count) >= MAX_PEERS )); then
+    echo "This node is full (${MAX_PEERS} devices)." >&2; exit 1
+  fi
+  if [[ -z "$pub" ]]; then
+    priv=$(wg genkey)
+    pub=$(printf '%s' "$priv" | wg pubkey)
+  fi
+  [[ "$pub" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "That does not look like a WireGuard public key." >&2; exit 1; }
+
+  host=$(next_host) || { echo "No free addresses left." >&2; exit 1; }
+  local ip4="${WG_NET4}.${host}/32" ip6="${WG_NET6}:${host}/128"
+
+  {
+    echo "# aspida:label=${label}"
+    echo "[Peer]"
+    echo "PublicKey = ${pub}"
+    echo "AllowedIPs = ${ip4}, ${ip6}"
+    echo
+  } >> "$PEERS"
+  wg set "$WG_IF" peer "$pub" allowed-ips "${ip4},${ip6}"
+
+  echo "Added '${label}' at ${ip4%/32}."
+  if [[ -n "$priv" ]]; then
+    local conf
+    conf=$(cat <<EOF
+[Interface]
+PrivateKey = ${priv}
+Address = ${ip4}, ${ip6}
+DNS = ${WG_NET4}.1, ${WG_NET6}:1
+
+[Peer]
+PublicKey = $(cat /etc/wireguard/server.pub)
+Endpoint = ${ENDPOINT}:${WG_PORT}
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+EOF
+)
+    echo
+    echo "Scan this in the Aspida or WireGuard app. It is shown once and not stored."
+    printf '%s\n' "$conf" | qrencode -t ansiutf8
+    echo
+    printf '%s\n' "$conf"
+    unset priv conf
+  else
+    echo "Server public key: $(cat /etc/wireguard/server.pub)"
+    echo "Endpoint:          ${ENDPOINT}:${WG_PORT}"
+    echo "Device address:    ${ip4}, ${ip6}"
+    echo "DNS:               ${WG_NET4}.1"
+  fi
+}
+
+cmd_remove() {
+  local label="${1:-}" pub tmp
+  valid_label "$label" || usage
+  pub=$(awk -v l="# aspida:label=${label}" '$0==l{f=1;next} f&&/^PublicKey/{print $3; exit}' "$PEERS")
+  [[ -n "$pub" ]] || { echo "No device called '${label}'." >&2; exit 1; }
+  wg set "$WG_IF" peer "$pub" remove
+  tmp=$(mktemp)
+  awk -v l="# aspida:label=${label}" '
+    $0==l {skip=1; next}
+    skip && /^$/ {skip=0; next}
+    !skip {print}
+  ' "$PEERS" > "$tmp"
+  install -m 600 "$tmp" "$PEERS"
+  rm -f "$tmp"
+  echo "Removed '${label}'."
+}
+
+cmd_list() {
+  printf '%-32s %s\n' LABEL ADDRESS
+  awk '/^# aspida:label=/{sub(/^# aspida:label=/,""); l=$0} /^AllowedIPs/{split($3,a,","); printf "%-32s %s\n", l, a[1]}' "$PEERS"
+  echo "$(peer_count) of ${MAX_PEERS} devices."
+}
+
+case "${1:-}" in
+  add)    shift; cmd_add "$@" ;;
+  remove) shift; cmd_remove "$@" ;;
+  list)   cmd_list ;;
+  *)      usage ;;
+esac
