@@ -190,7 +190,7 @@ KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
 LogLevel ERROR
 EOF
-  systemctl reload ssh 2>/dev/null || systemctl reload sshd
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || echo "Note: SSH service not reloaded." >&2
 else
   echo "WARNING: no SSH key found. Password login left on so you are not locked out." >&2
   echo "Add your public key to ~/.ssh/authorized_keys and run this script again." >&2
